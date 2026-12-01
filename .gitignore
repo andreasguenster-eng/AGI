@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+# workbook outputs and extracted data are confidential and stay out of the repository
+output/
+*.xlsx
+*.xlsb
+*.xlsm
+*.sqlite
