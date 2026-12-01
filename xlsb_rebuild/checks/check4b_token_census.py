@@ -89,22 +89,26 @@ def _init(root: str, db: str) -> None:
 
 def census_tokens(rgce: bytes):
     """(functions, names) multisets from pyxlsb2's reading, or None if it cannot tokenise."""
+    funcs = collections.Counter()
+    names = collections.Counter()
+    return (funcs, names) if _census_into(rgce, funcs, names) else None
+
+
+def _census_into(rgce: bytes, funcs, names) -> bool:
     from pyxlsb2 import ptgs
     from pyxlsb2.formula import Formula
 
     try:
         tokens = Formula.parse(rgce)._tokens
     except Exception:
-        return None
-    funcs = collections.Counter()
-    names = collections.Counter()
+        return False
     for tok in tokens:
         kind = type(tok)
         if kind is ptgs.UnknownPtg or kind is ptgs.ArrayPtg or kind is ptgs.MemAreaPtg or kind is ptgs.ExpPtg:
-            return None
+            return False
         if kind is ptgs.AttrPtg:
             if tok.flags == 0x04:
-                return None  # PtgAttrChoose: pyxlsb2 does not skip the jump table
+                return False  # PtgAttrChoose: pyxlsb2 does not skip the jump table
             if tok.flags == 0x10:
                 funcs["SUM"] += 1
         elif kind is ptgs.FuncPtg:
@@ -116,7 +120,12 @@ def census_tokens(rgce: bytes):
             names[_NAMES2[tok.idx - 1]] += 1
         elif kind is ptgs.NameXPtg:
             names[("namex", tok.sheet_idx, tok.name_idx)] += 1
-    return funcs, names
+        elif kind is ptgs.MemFuncPtg or kind is ptgs.MemNoMemPtg:
+            # pyxlsb2 keeps the sub-expression of a Mem token as opaque bytes;
+            # tokenise those bytes with pyxlsb2 as well.
+            if not _census_into(tok._subex, funcs, names):
+                return False
+    return True
 
 
 def census_text(text: str):

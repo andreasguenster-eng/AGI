@@ -206,19 +206,72 @@ def raw_streams(path: str, wanted: set):
     return cells, linked
 
 
-KINDS = [
-    ("Smart View add-in call (HsGetValue), ING_TB_USD row 8",
-     "SELECT sheet_idx, a1 FROM cells WHERE sheet_idx=(SELECT sheet_idx FROM sheets WHERE name='ING_TB_USD') AND row=8 AND formula LIKE '%HsGetValue%' ORDER BY col LIMIT ?"),
-    ("MAP/LAMBDA dynamic array, ING_TB_USD row 8 columns R:BS",
-     "SELECT sheet_idx, a1 FROM cells WHERE sheet_idx=(SELECT sheet_idx FROM sheets WHERE name='ING_TB_USD') AND row=8 AND col BETWEEN 18 AND 71 AND formula LIKE '%LAMBDA%' ORDER BY col LIMIT ?"),
-    ("LET", "SELECT sheet_idx, a1 FROM cells WHERE formula LIKE '%\\_xlfn.LET(%' ESCAPE '\\' ORDER BY length(formula) LIMIT ?"),
-    ("sheet-qualified (3-D) references", "SELECT sheet_idx, a1 FROM cells WHERE fkind='normal' AND formula LIKE '%''!%' AND length(formula) < 160 ORDER BY sheet_idx DESC, row LIMIT ?"),
-    ("defined names", "SELECT c.sheet_idx, c.a1 FROM cells c WHERE c.fkind='normal' AND length(c.formula) < 200 AND EXISTS (SELECT 1 FROM names n WHERE n.is_builtin=0 AND n.hidden=0 AND instr(c.formula, n.name) > 0) ORDER BY c.sheet_idx * 7919 % 101, c.row LIMIT ?"),
-    ("array constants", "SELECT sheet_idx, a1 FROM cells WHERE formula LIKE '%{%' AND length(formula) < 400 ORDER BY sheet_idx * 7919 % 97, row LIMIT ?"),
-    ("shared-formula children far from the master",
-     "SELECT c.sheet_idx, c.a1 FROM cells c WHERE c.fkind='shared' AND c.a1 <> c.shared_master AND length(c.formula) < 300 ORDER BY (c.row - (SELECT m.row FROM cells m WHERE m.sheet_idx=c.sheet_idx AND m.a1=c.shared_master)) DESC LIMIT ?"),
-    ("implicit intersection (_xlfn.SINGLE)", "SELECT sheet_idx, a1 FROM cells WHERE formula LIKE '%\\_xlfn.SINGLE(%' ESCAPE '\\' ORDER BY sheet_idx * 7919 % 89, length(formula) LIMIT ?"),
-]
+def _row_of(a1: str) -> int:
+    return int("".join(ch for ch in a1 if ch.isdigit()))
+
+
+def pick(con: sqlite3.Connection, per_kind: int):
+    """Choose the cells to print: one pass over all formulas, a few per kind."""
+    names = [n for (n,) in con.execute("SELECT name FROM names WHERE is_builtin=0 AND hidden=0")]
+    import re
+
+    name_re = re.compile(r"(?<![A-Za-z0-9_.!'])(?:" + "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True)) + r")(?![A-Za-z0-9_.(!])") if names else None
+    tb_usd = con.execute("SELECT sheet_idx FROM sheets WHERE name='ING_TB_USD'").fetchone()
+    tb_usd = tb_usd[0] if tb_usd else -1
+    kinds = [
+        "Smart View add-in call (HsGetValue), ING_TB_USD row 8",
+        "MAP/LAMBDA dynamic array, ING_TB_USD row 8 columns R:BS",
+        "LET",
+        "sheet-qualified (3-D) references",
+        "defined names",
+        "array constants",
+        "shared-formula children far from the master",
+        "implicit intersection (_xlfn.SINGLE)",
+    ]
+    found = {k: [] for k in kinds}
+    far = []  # (distance, sheet_idx, a1)
+    seen_sheets = {k: set() for k in kinds}
+
+    def add(kind, sheet_idx, a1, spread=True):
+        bucket = found[kind]
+        if len(bucket) >= per_kind:
+            return
+        if spread and sheet_idx in seen_sheets[kind] and len(seen_sheets[kind]) < per_kind:
+            return  # prefer different sheets while there is room
+        seen_sheets[kind].add(sheet_idx)
+        bucket.append((sheet_idx, a1))
+
+    for sheet_idx, a1, row, col, text, fkind, master in con.execute(
+        "SELECT sheet_idx, a1, row, col, formula, fkind, shared_master FROM cells WHERE formula IS NOT NULL ORDER BY sheet_idx DESC, row, col"
+    ):
+        if sheet_idx == tb_usd and row == 8:
+            if "HsGetValue" in text:
+                add(kinds[0], sheet_idx, a1, spread=False)
+            if 18 <= col <= 71 and "_xlfn.LAMBDA(" in text:
+                add(kinds[1], sheet_idx, a1, spread=False)
+        if "_xlfn.LET(" in text:
+            add(kinds[2], sheet_idx, a1)
+        if fkind == "shared" and a1 != master:
+            far.append((_row_of(a1) - _row_of(master), sheet_idx, a1))
+            if len(far) > 4096:
+                far.sort(reverse=True)
+                del far[64:]
+        if len(text) < 260:
+            if "!" in text and fkind == "normal" and "'" in text:
+                add(kinds[3], sheet_idx, a1)
+            if "{" in text:
+                add(kinds[5], sheet_idx, a1)
+            if "_xlfn.SINGLE(" in text:
+                add(kinds[7], sheet_idx, a1)
+            if name_re is not None and len(found[kinds[4]]) < per_kind and name_re.search(text):
+                add(kinds[4], sheet_idx, a1)
+    far.sort(reverse=True)
+    used = set()
+    for _, sheet_idx, a1 in far:
+        if sheet_idx not in used and len(found[kinds[6]]) < per_kind:
+            used.add(sheet_idx)
+            found[kinds[6]].append((sheet_idx, a1))
+    return [(k, found[k]) for k in kinds]
 
 
 def main() -> int:
@@ -229,10 +282,7 @@ def main() -> int:
     args = parser.parse_args()
     con = sqlite3.connect(args.db)
     parts = {i: (n, p) for i, n, p in con.execute("SELECT sheet_idx, name, part FROM sheets")}
-    picks = []
-    for title, sql in KINDS:
-        rows = con.execute(sql, (args.per_kind,)).fetchall()
-        picks.append((title, rows))
+    picks = pick(con, args.per_kind)
     by_sheet = {}
     for _, rows in picks:
         for sheet_idx, a1 in rows:
