@@ -13,8 +13,10 @@ selected sheets (default: all sheets) this compares
 * booleans, error codes (mapped with a table local to this script) and blanks.
 
 pyxlsb has no handler for BrtCellSt (record 6, inline string constant) and
-silently skips those records; such cells are counted as "not covered" (they
-must be constant strings, anything else left over is reported as a mismatch).
+silently skips those records; such cells are counted as "not_covered" by
+pyxlsb (they must be constant strings, anything else left over is reported as
+a mismatch) and are then compared against pyxlsb2, which does read record 6
+("inline_checked").
 
 pyxlsb is used ONLY here, as an oracle.  Exit status 0 when no mismatch.
 """
@@ -65,6 +67,7 @@ def _check(job):
                 pb.FORMULA_BOOL, pb.FORMULA_BOOLERR}
     row = None
     seen = set()
+    uncovered = {}
 
     def bad(msg):
         stats["mismatch"] += 1
@@ -122,8 +125,30 @@ def _check(job):
         if key not in seen:
             if vtype == "s" and fkind is None:
                 stats["not_covered"] += 1
+                uncovered[key] = value
             else:
                 bad(f"cell {key} ({vtype}, fkind={fkind!r}) is in the database but pyxlsb did not yield it")
+    if uncovered:
+        # Second oracle for the inline strings only: pyxlsb2 does read BrtCellSt.
+        from pyxlsb2 import recordtypes as rt2
+        from pyxlsb2.recordreader import RecordReader as Reader2
+
+        stats["inline_checked"] = 0
+        with open(os.path.join(_ROOT, part), "rb") as fh:
+            row = None
+            for rectype, rec in Reader2(fh):
+                if rectype == rt2.ROW_HDR:
+                    row = rec.r
+                elif rectype == rt2.CELL_ST:
+                    key = (row + 1, rec.c + 1)
+                    if key not in uncovered:
+                        bad(f"pyxlsb2 inline string at {key} is not an uncovered string cell")
+                    elif uncovered.pop(key) != rec.v:
+                        bad(f"inline string at {key} differs from pyxlsb2")
+                    else:
+                        stats["inline_checked"] += 1
+        if uncovered:
+            bad(f"{len(uncovered)} string cells seen by neither pyxlsb nor pyxlsb2")
     return stats
 
 
@@ -148,12 +173,12 @@ def main() -> int:
     bad_sheets = []
     with multiprocessing.Pool(args.jobs, initializer=_init, initargs=(args.root, args.db)) as pool:
         for stats in pool.imap_unordered(_check, jobs, chunksize=1):
-            for key in ("cells", "numbers", "strings", "bools", "errors", "blanks", "not_covered", "mismatch"):
-                total[key] = total.get(key, 0) + stats[key]
+            for key in ("cells", "numbers", "strings", "bools", "errors", "blanks", "not_covered", "inline_checked", "mismatch"):
+                total[key] = total.get(key, 0) + stats.get(key, 0)
             if stats["mismatch"]:
                 bad_sheets.append(stats)
     print(f"sheets compared: {len(jobs)}")
-    for key in ("cells", "numbers", "strings", "bools", "errors", "blanks", "not_covered", "mismatch"):
+    for key in ("cells", "numbers", "strings", "bools", "errors", "blanks", "not_covered", "inline_checked", "mismatch"):
         print(f"{key:>12}: {total.get(key, 0)}")
     for stats in sorted(bad_sheets, key=lambda s: s["sheet_idx"]):
         print(f"MISMATCH sheet {stats['sheet_idx']}: {stats['mismatch']} cells")

@@ -90,8 +90,10 @@ class FormulaContext:
     """Everything a formula needs from workbook.bin to be printed."""
 
     sheet_names: List[str]
-    #: ``(text, scope)`` per BrtName, in file order; PtgName indexes it 1-based.
-    names: List[Tuple[str, Optional[int]]]
+    #: ``(text, scope, is_future_function)`` per BrtName, in file order; PtgName
+    #: indexes it 1-based.  ``is_future_function`` is true for the hidden
+    #: ``_xlfn.*`` function names (fFutureFunction and fFunc both set).
+    names: List[Tuple[str, Optional[int], bool]]
     #: BrtExternSheet entries: (supporting-link index, first sheet, last sheet).
     xti: List[Tuple[int, int, int]]
     sups: List[SupLink]
@@ -135,7 +137,7 @@ class FormulaContext:
         """Text of ``PtgName`` (1-based index into the BrtName list)."""
         if not 1 <= index1 <= len(self.names):
             raise FormulaError(f"PtgName index {index1} outside the name table")
-        text, scope = self.names[index1 - 1]
+        text, scope, _ = self.names[index1 - 1]
         if scope is not None and scope != host_sheet:
             # A sheet-scoped name seen from elsewhere must be qualified.
             return f"{quote_sheet(self.sheet_names[scope])}!{text}"
@@ -273,6 +275,53 @@ _BINARY_OPS = {
 }
 
 
+class _Callee(str):
+    """Operand text that may legitimately be the callee of a PtgFuncVar 0x00FF
+    call: produced directly by a PtgName / PtgNameX token, or the result of a
+    call or parenthesised expression (a LAMBDA being invoked)."""
+
+    __slots__ = ()
+
+
+class _FutureName(_Callee):
+    """Operand text of a PtgName that refers to an ``_xlfn.`` future function."""
+
+    __slots__ = ()
+
+
+class _DisplacedCallee(FormulaError):
+    """Internal: the strict reverse-polish reading mis-pairs a future-function
+    name with its call (see ``decode_formula``)."""
+
+
+#: (min, max) argument counts of future functions, used only to validate the
+#: repair of a displaced callee.  ``None`` = unbounded.
+_FUTURE_ARITY = {
+    "_xlfn.SINGLE": (1, 1),
+    "_xlfn.ISFORMULA": (1, 1),
+    "_xlfn.IFERROR": (2, 2),
+    "_xlfn.IFNA": (2, 2),
+    "_xlfn.UNIQUE": (1, 3),
+    "_xlfn._xlws.SORT": (1, 4),
+    "_xlfn._xlws.FILTER": (2, 3),
+    "_xlfn.SEQUENCE": (1, 4),
+    "_xlfn.XMATCH": (2, 4),
+    "_xlfn.XLOOKUP": (3, 6),
+    "_xlfn.TEXTJOIN": (3, None),
+    "_xlfn.CONCAT": (1, None),
+    "_xlfn.LET": (3, None),
+    "_xlfn.LAMBDA": (1, None),
+    "_xlfn.MAP": (2, None),
+    "_xlfn.SHEET": (0, 1),
+    "_xlfn.SHEETS": (0, 1),
+    "_xlfn.AVERAGEIF": (2, 3),
+    "_xlfn.SUMIFS": (3, None),
+    "_xlfn.COUNTIFS": (2, None),
+    "_xlfn.AGGREGATE": (3, None),
+    "_xlfn.ANCHORARRAY": (1, 1),
+}
+
+
 def _cell_text(r: int, c: int, rrel: int, crel: int) -> str:
     return f"{'' if crel else '$'}{col_name(c)}{'' if rrel else '$'}{r + 1}"
 
@@ -369,6 +418,7 @@ def decode_formula(
     col: int = 0,
     sheet: Optional[int] = None,
     mode: int = MODE_CELL,
+    notes: Optional[List[str]] = None,
 ) -> str:
     """Decode one parsed formula to canonical text.
 
@@ -376,9 +426,32 @@ def decode_formula(
     relative tokens of shared formulas); ``sheet`` is the zero-based index of
     the host sheet (used to decide whether a sheet-scoped name needs a
     qualifier).  Raises :class:`FormulaError` on anything not understood.
+
+    Displaced future-function names
+    -------------------------------
+    A call to an ``_xlfn.`` function is stored as ``PtgName(callee)``, the
+    arguments, then ``PtgFuncVar(iftab=0x00FF)``; in reverse-polish order the
+    callee is the first operand of the call.  Excel has been observed to write
+    the callee name *late*, immediately before a ``PtgMemFunc`` inside the
+    first argument (e.g. for ``UNIQUE(a&b&x:INDEX(...))``), so that a strict
+    stack reading pairs the name with the wrong operator and yields text that
+    is not a formula at all.  The strict reading is always tried first and is
+    used whenever every future-function name ends up as the callee of a call.
+    Otherwise the formula is decoded again treating future-function names as
+    call markers (matched last-in-first-out with the 0x00FF calls, argument
+    counts validated against the known signatures).  When that fallback is
+    used a line is appended to ``notes`` so the caller can record it; without
+    a ``notes`` list the fallback is refused and the error is raised.
     """
     try:
-        return _decode(rgce, rgcb, ctx, row, col, sheet, mode)
+        try:
+            return _decode(rgce, rgcb, ctx, row, col, sheet, mode, False)
+        except _DisplacedCallee as exc:
+            if notes is None:
+                raise FormulaError(str(exc)) from None
+            text = _decode(rgce, rgcb, ctx, row, col, sheet, mode, True)
+            notes.append(f"displaced future-function name repaired ({exc})")
+            return text
     except (IndexError, struct.error):
         raise FormulaError("token stream truncated") from None
     except UnicodeDecodeError as exc:
@@ -393,6 +466,7 @@ def _decode(
     col: int,
     sheet: Optional[int],
     mode: int,
+    marker_mode: bool,
 ) -> str:
     n = len(rgce)
     pos = 0
@@ -407,6 +481,11 @@ def _decode(
     name_mode = mode == MODE_NAME
     if name_mode:
         row = col = 0
+    # Book-keeping for future-function names (see decode_formula).
+    future_seen = 0  # PtgName tokens naming an _xlfn. function
+    future_called = 0  # ... of which were consumed as the callee of a call
+    markers: List[Tuple[str, int]] = []  # marker mode: (name text, stack depth when seen)
+    names = ctx.names
 
     while pos < n:
         ptg = rgce[pos]
@@ -433,6 +512,21 @@ def _decode(
                     raise FormulaError("PtgFuncVar with reserved high bit of cparams set")
                 if iftab & 0x8000:
                     raise FormulaError(f"command-equivalent function (Cetab 0x{iftab & 0x7FFF:04X}) not supported")
+                fname = None
+                if iftab == IFTAB_USER_DEFINED:
+                    # Callee is the first operand: a PtgName (_xlfn.* future
+                    # function, VBA function), a PtgNameX (add-in function) or
+                    # a call / parenthesised expression yielding a LAMBDA.
+                    if argc == 0:
+                        raise FormulaError("user-defined function call without a callee operand")
+                    if marker_mode and markers and markers[-1][1] > len(stack) - argc:
+                        # Repair mode: the innermost open future-function name
+                        # is the callee.  It was never pushed, so the call
+                        # owns only argc-1 operands.  (A marker seen at stack
+                        # depth d is the callee exactly when d is above the
+                        # depth an operand callee would sit at.)
+                        fname = markers.pop()[0]
+                        argc -= 1
                 if argc > len(stack):
                     raise FormulaError("PtgFuncVar pops more operands than available")
                 if argc:
@@ -440,20 +534,24 @@ def _decode(
                     del stack[-argc:]
                 else:
                     args = []
-                if iftab == IFTAB_USER_DEFINED:
-                    # Callee is the first operand: a PtgName (_xlfn.* future
-                    # function, VBA function), a PtgNameX (add-in function) or
-                    # any expression yielding a LAMBDA.
-                    if not args:
-                        raise FormulaError("user-defined function call without a callee operand")
+                if fname is not None:
+                    low, high = _FUTURE_ARITY.get(fname.strip(), (0, None))
+                    if len(args) < low or (high is not None and len(args) > high):
+                        raise FormulaError(f"cannot repair displaced callee: {fname.strip()} with {len(args)} arguments")
+                elif iftab == IFTAB_USER_DEFINED:
                     fname = args[0]
+                    kind = type(fname)
+                    if kind is _FutureName:
+                        future_called += 1
+                    elif kind is not _Callee:
+                        raise _DisplacedCallee("the callee of a user-defined call is not a name or call")
                     del args[0]
                 else:
                     try:
                         fname = FTAB[iftab][0]
                     except KeyError:
                         raise FormulaError(f"unknown function index 0x{iftab:04X}") from None
-                text = f"{fname}{ws_open}({','.join(args)}{ws_close})"
+                text = _Callee(f"{fname}{ws_open}({','.join(args)}{ws_close})")
                 ws_open = ws_close = ""
             elif base == 0x21:  # PtgFunc
                 iftab = _u16(rgce, pos)[0]
@@ -478,8 +576,18 @@ def _decode(
                 pos += 12
                 text = _area_text(*_resolve_area(raw, row, col, name_mode))
             elif base == 0x23:  # PtgName
-                text = ctx.name_text(_u32(rgce, pos)[0], sheet)
+                index1 = _u32(rgce, pos)[0]
                 pos += 4
+                text = ctx.name_text(index1, sheet)
+                if names[index1 - 1][2]:
+                    if marker_mode:
+                        markers.append((ws + text, len(stack)))
+                        ws = ""
+                        continue
+                    future_seen += 1
+                    text = _FutureName(text)
+                else:
+                    text = _Callee(text)
             elif base == 0x3A:  # PtgRef3d
                 ixti, r, cw = _unpack_ref3d(rgce, pos)
                 pos += 8
@@ -510,7 +618,7 @@ def _decode(
                 text = _area_text(*_resolve_area(raw, row, col, True))
             elif base == 0x39:  # PtgNameX
                 ixti = _u16(rgce, pos)[0]
-                text = ctx.namex_text(ixti, _u32(rgce, pos + 2)[0])
+                text = _Callee(ctx.namex_text(ixti, _u32(rgce, pos + 2)[0]))
                 pos += 6
             elif base == 0x20:  # PtgArray: 14 unused bytes in BIFF12, values in rgcb
                 pos += 14
@@ -543,7 +651,7 @@ def _decode(
             else:
                 raise FormulaError(f"unsupported ptg 0x{ptg:02X}")
             if ws:
-                text = ws + text
+                text = type(text)(ws + text)  # keep the _Callee / _FutureName tag
                 ws = ""
             push(text)
             continue
@@ -571,7 +679,7 @@ def _decode(
         elif ptg == 0x15:  # PtgParen
             if not stack:
                 raise FormulaError("PtgParen without operand")
-            push(f"{ws}{ws_open}({pop()}{ws_close})")
+            push(_Callee(f"{ws}{ws_open}({pop()}{ws_close})"))
             ws = ws_open = ws_close = ""
             continue
         elif ptg == 0x19:  # PtgAttr*
@@ -654,6 +762,12 @@ def _decode(
         raise FormulaError(f"formula left {len(stack)} operands on the stack")
     if xpos != len(rgcb):
         raise FormulaError(f"rgcb has {len(rgcb) - xpos} unconsumed bytes")
+    if markers:
+        raise FormulaError(f"cannot repair displaced callee: {len(markers)} future-function names left without a call")
+    if future_called != future_seen:
+        # A future-function name was consumed by something other than its own
+        # call: the strict reading is wrong even though the stack balanced.
+        raise _DisplacedCallee(f"{future_seen - future_called} future-function name(s) not used as a callee")
     result = stack[0]
     if ws or ws_open or ws_close:
         # Trailing white space after the last token (Excel keeps it).

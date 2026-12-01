@@ -66,11 +66,13 @@ class DefinedName:
     hidden: bool
     is_func: bool
     is_builtin: bool
+    is_future_function: bool  # hidden _xlfn.* function name (fFutureFunction and fFunc)
     comment: Optional[str]
     rgce: bytes
     rgcb: bytes
     formula: Optional[str] = None
     error: Optional[str] = None
+    notes: List[str] = field(default_factory=list)  # repairs applied while decoding
 
 
 @dataclass
@@ -89,7 +91,7 @@ class Workbook:
     def formula_context(self) -> FormulaContext:
         return FormulaContext(
             sheet_names=[s.name for s in self.sheets],
-            names=[(n.name, n.scope) for n in self.names],
+            names=[(n.name, n.scope, n.is_future_function) for n in self.names],
             xti=list(self.xti),
             sups=list(self.sups),
         )
@@ -152,6 +154,7 @@ def _parse_name(index: int, buf: bytes) -> DefinedName:
         hidden=bool(flags & 0x01),
         is_func=bool(flags & 0x02),
         is_builtin=is_builtin,
+        is_future_function=bool(flags & 0x20000) and bool(flags & 0x02),
         comment=comment,
         rgce=rgce,
         rgcb=rgcb,
@@ -381,7 +384,9 @@ def load_workbook(root: str) -> Workbook:
             nm.formula = None
             continue
         try:
-            nm.formula = decode_formula(nm.rgce, nm.rgcb, ctx, 0, 0, nm.scope, MODE_NAME)
+            notes: List[str] = []
+            nm.formula = decode_formula(nm.rgce, nm.rgcb, ctx, 0, 0, nm.scope, MODE_NAME, notes)
+            nm.notes = notes
         except FormulaError as exc:
             nm.error = str(exc)
     return workbook

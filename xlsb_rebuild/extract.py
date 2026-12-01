@@ -30,7 +30,7 @@ from typing import Dict, List, Optional, Tuple
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from biff12 import ERROR_LITERALS, a1, decode_rk, iter_records, rfx_a1  # noqa: E402
-from formula import MODE_SHARED, FormulaContext, FormulaError, decode_formula, ptg_exp_target  # noqa: E402
+from formula import MODE_CELL, MODE_SHARED, FormulaContext, FormulaError, decode_formula, ptg_exp_target  # noqa: E402
 from workbook import Workbook, load_shared_strings, load_workbook, sqlite_safe  # noqa: E402
 
 EXTRACTOR_VERSION = "1.0.0"
@@ -180,6 +180,7 @@ def parse_sheet(
     in_sheet_data = False
     n_sst = len(sst)
     append = cells.append
+    notes: List[str] = []  # filled by decode_formula when it had to repair a formula
 
     for rid, off, length in iter_records(data):
         counts[rid] = counts.get(rid, 0) + 1
@@ -295,8 +296,10 @@ def parse_sheet(
                     try:
                         this_target = ptg_exp_target(rgce, rgcb)
                         if this_target is None:
-                            formula = decode_formula(rgce, rgcb, ctx, row0, col0, sheet0)
+                            formula = decode_formula(rgce, rgcb, ctx, row0, col0, sheet0, MODE_CELL, notes)
                             fkind = "normal"
+                            if notes:
+                                errors.append((sheet_idx, a1(row0, col0), "repaired", notes.pop(), rgce.hex()))
                         else:
                             pending.append((len(cells), this_target, row0, col0))
                     except FormulaError as exc:
@@ -323,8 +326,10 @@ def parse_sheet(
         if link is not None:
             link.users += 1
             try:
-                cell[6] = decode_formula(link.rgce, link.rgcb, ctx, r, c, sheet0, MODE_SHARED)
+                cell[6] = decode_formula(link.rgce, link.rgcb, ctx, r, c, sheet0, MODE_SHARED, notes)
                 cell[7] = "shared"
+                if notes:
+                    errors.append((sheet_idx, cell[3], "repaired", notes.pop(), link.rgce.hex()))
             except FormulaError as exc:
                 errors.append((sheet_idx, cell[3], "shared", str(exc), link.rgce.hex()))
                 cell[7] = "error"
@@ -340,8 +345,10 @@ def parse_sheet(
             cell[8] = rfx_a1(link.rfx)
             if (r, c) == target:
                 try:
-                    cell[6] = decode_formula(link.rgce, link.rgcb, ctx, r, c, sheet0, MODE_SHARED)
+                    cell[6] = decode_formula(link.rgce, link.rgcb, ctx, r, c, sheet0, MODE_SHARED, notes)
                     cell[7] = "dynamic" if dynamic_cm.get(cell[11]) else "array"
+                    if notes:
+                        errors.append((sheet_idx, cell[3], "repaired", notes.pop(), link.rgce.hex()))
                 except FormulaError as exc:
                     errors.append((sheet_idx, cell[3], "array", str(exc), link.rgce.hex()))
                     cell[7] = "error"
@@ -365,7 +372,7 @@ def parse_sheet(
     shared_rows = []
     for target, link in shared.items():
         try:
-            text = decode_formula(link.rgce, link.rgcb, ctx, target[0], target[1], sheet0, MODE_SHARED)
+            text = decode_formula(link.rgce, link.rgcb, ctx, target[0], target[1], sheet0, MODE_SHARED, [])
         except FormulaError as exc:
             text = None
             errors.append((sheet_idx, a1(*target), "shared-master", str(exc), link.rgce.hex()))
@@ -375,7 +382,7 @@ def parse_sheet(
     array_rows = []
     for target, link in arrays.items():
         try:
-            text = decode_formula(link.rgce, link.rgcb, ctx, target[0], target[1], sheet0, MODE_SHARED)
+            text = decode_formula(link.rgce, link.rgcb, ctx, target[0], target[1], sheet0, MODE_SHARED, [])
         except FormulaError as exc:
             text = None  # already reported through the master cell
             if link.users == 0:
@@ -519,6 +526,11 @@ def extract(root: str, out_path: str, jobs: int = 4, source: Optional[str] = Non
                 con.execute(
                     "INSERT INTO decode_errors VALUES (?,?,?,?,?)",
                     (None, nm.name, "name", nm.error, nm.rgce.hex()),
+                )
+            for note in nm.notes:
+                con.execute(
+                    "INSERT INTO decode_errors VALUES (?,?,?,?,?)",
+                    (None, nm.name, "repaired", note, nm.rgce.hex()),
                 )
         for i, (sup_index, first, last) in enumerate(workbook.xti):
             kind = workbook.sups[sup_index].kind if sup_index < len(workbook.sups) else None
