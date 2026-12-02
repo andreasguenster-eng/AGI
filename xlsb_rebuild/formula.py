@@ -34,6 +34,7 @@ from __future__ import annotations
 import re
 import struct
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Dict, List, Optional, Tuple
 
 from biff12 import ERROR_LITERALS, MAX_COL, MAX_ROW, col_name
@@ -230,19 +231,24 @@ def quote_sheet_range(first: str, last: str, book: str = "") -> str:
 
 
 def format_number(x: float) -> str:
-    """Shortest text that round-trips the double; integers without ``.0``."""
+    """Text of a numeric literal: the shortest digits that round-trip the double.
+
+    Integers are written without ``.0``.  Other values use plain decimal
+    notation while the exponent is moderate (``0.00005``, ``1234.5``) and
+    Excel-style scientific notation beyond that (``9.99E+15``, ``1E-12``).
+    """
     if x != x or x in (float("inf"), float("-inf")):
         raise FormulaError(f"non-finite number {x!r} in formula")
     if x == int(x) and abs(x) < 1e15:
         return str(int(x))
-    text = repr(x)
-    if "e" in text:
-        mantissa, exponent = text.split("e")
-        if mantissa.endswith(".0"):
-            mantissa = mantissa[:-2]
-        sign = "-" if exponent.startswith("-") else "+"
-        text = f"{mantissa}E{sign}{exponent.lstrip('+-').lstrip('0') or '0'}"
-    return text
+    value = Decimal(repr(x))  # repr() is the shortest round-trip form
+    exponent = value.adjusted()
+    if -10 <= exponent < 15:
+        return format(value, "f")
+    sign, digits, _ = value.as_tuple()
+    text = "".join(map(str, digits)).rstrip("0") or "0"
+    mantissa = text[0] + ("." + text[1:] if len(text) > 1 else "")
+    return f"{'-' if sign else ''}{mantissa}E{'+' if exponent >= 0 else '-'}{abs(exponent)}"
 
 
 def quote_string(s: str) -> str:
@@ -686,23 +692,23 @@ def _decode(
             attr = rgce[pos]
             pos += 1
             if attr == 0x40 or attr == 0x41:  # PtgAttrSpace / PtgAttrSpaceSemi
-                kind = rgce[pos]
+                space_type = rgce[pos]
                 count = rgce[pos + 1]
                 pos += 2
-                if kind == 0 or kind == 6:
+                if space_type == 0 or space_type == 6:  # spaces before the next token / after "="
                     ws += " " * count
-                elif kind == 1:
+                elif space_type == 1:  # line breaks before the next token
                     ws += "\n" * count
-                elif kind == 2:
+                elif space_type == 2:  # spaces before "("
                     ws_open += " " * count
-                elif kind == 3:
+                elif space_type == 3:  # line breaks before "("
                     ws_open += "\n" * count
-                elif kind == 4:
+                elif space_type == 4:  # spaces before ")"
                     ws_close += " " * count
-                elif kind == 5:
+                elif space_type == 5:  # line breaks before ")"
                     ws_close += "\n" * count
                 else:
-                    raise FormulaError(f"unknown PtgAttrSpace type {kind}")
+                    raise FormulaError(f"unknown PtgAttrSpace type {space_type}")
             elif attr == 0x10:  # PtgAttrSum: SUM with one argument
                 pos += 2
                 if not stack:

@@ -168,6 +168,21 @@ def main() -> int:
         failures.append("total cell records != rows in cells")
     if n_formula_records != n_db - by_kind.get("constant", 0):
         failures.append("formula records != cells with a formula kind")
+    # Sheet-scoped built-in names (print areas, filter ranges) refer to their own
+    # sheet: an independent confirmation that BrtName.itab indexes the tab order.
+    n_scoped = n_ok = 0
+    sheet_names = dict(con.execute("SELECT sheet_idx, name FROM sheets").fetchall())
+    for name, scope, formula in con.execute(
+        "SELECT name, scope_sheet_idx, formula FROM names WHERE is_builtin=1 AND scope_sheet_idx IS NOT NULL AND formula IS NOT NULL"
+    ):
+        n_scoped += 1
+        sheet = sheet_names.get(scope, "")
+        quoted = "'" + sheet.replace("'", "''") + "'!"
+        if formula.startswith(sheet + "!") or formula.startswith(quoted):
+            n_ok += 1
+        else:
+            failures.append(f"built-in name {name} scoped to sheet {scope} does not refer to that sheet")
+    print(f"sheet-scoped built-in names referring to their own sheet: {n_ok} of {n_scoped}")
     print(f"failures: {len(failures)}")
     for line in failures[:50]:
         print("  FAIL", line)

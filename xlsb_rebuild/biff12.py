@@ -18,7 +18,7 @@ import struct
 from typing import Iterator, Tuple
 
 # --------------------------------------------------------------------------
-# Record ids used by this package (spec numbering)
+# Record ids of worksheet cells (spec numbering, [MS-XLSB] 2.3.2)
 # --------------------------------------------------------------------------
 BRT_ROW_HDR = 0
 BRT_CELL_BLANK = 1
@@ -32,59 +32,21 @@ BRT_FMLA_STRING = 8
 BRT_FMLA_NUM = 9
 BRT_FMLA_BOOL = 10
 BRT_FMLA_ERROR = 11
-BRT_SST_ITEM = 19
-BRT_NAME = 39
 BRT_CELL_META = 49
-BRT_VALUE_META = 50
-BRT_MDTINFO = 51
-BRT_MDB = 54
 BRT_CELL_R_STRING = 62
 BRT_BEGIN_SHEET_DATA = 145
 BRT_END_SHEET_DATA = 146
 BRT_WS_DIM = 148
-BRT_WB_PROP = 153
-BRT_BUNDLE_SH = 156
-BRT_CALC_PROP = 157
-BRT_BEGIN_SST = 159
-BRT_BEGIN_ESMDTINFO = 334
-BRT_BEGIN_ESMDB = 336
-BRT_END_ESMDB = 337
-BRT_BEGIN_EXTERNALS = 353
-BRT_SUP_SAME = 354
-BRT_SUP_BOOK_SRC = 355
-BRT_SUP_SELF = 357
-BRT_BEGIN_SUP_BOOK = 360
-BRT_PLACEHOLDER_NAME = 361
-BRT_EXTERN_SHEET = 362
-BRT_SUP_TABS = 362 + 0  # placeholder, real id resolved below
 BRT_ARR_FMLA = 426
 BRT_SHR_FMLA = 427
-BRT_TABLE = 428
-BRT_SUP_NAME_START = 577
-BRT_SUP_ADDIN = 667
 
 #: Record ids that carry one worksheet cell.
-CELL_RECORD_IDS = frozenset(
-    (
-        BRT_CELL_BLANK,
-        BRT_CELL_RK,
-        BRT_CELL_ERROR,
-        BRT_CELL_BOOL,
-        BRT_CELL_REAL,
-        BRT_CELL_ST,
-        BRT_CELL_ISST,
-        BRT_FMLA_STRING,
-        BRT_FMLA_NUM,
-        BRT_FMLA_BOOL,
-        BRT_FMLA_ERROR,
-        BRT_CELL_R_STRING,
-    )
-)
+CELL_RECORD_IDS = frozenset(range(BRT_CELL_BLANK, BRT_FMLA_ERROR + 1))
 
 #: Record ids of cells that carry a formula.
 FORMULA_RECORD_IDS = frozenset((BRT_FMLA_STRING, BRT_FMLA_NUM, BRT_FMLA_BOOL, BRT_FMLA_ERROR))
 
-#: Error byte -> literal ([MS-XLSB] 2.5.97.2 BErr / 2.5.98.43 FmlaError).
+#: Error byte -> literal (BErr values of [MS-XLSB]).
 ERROR_LITERALS = {
     0x00: "#NULL!",
     0x07: "#DIV/0!",

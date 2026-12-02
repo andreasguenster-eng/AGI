@@ -216,6 +216,7 @@ def pick(con: sqlite3.Connection, per_kind: int):
     import re
 
     name_re = re.compile(r"(?<![A-Za-z0-9_.!'])(?:" + "|".join(re.escape(n) for n in sorted(names, key=len, reverse=True)) + r")(?![A-Za-z0-9_.(!])") if names else None
+    string_re = re.compile(r'"(?:[^"]|"")*"')
     tb_usd = con.execute("SELECT sheet_idx FROM sheets WHERE name='ING_TB_USD'").fetchone()
     tb_usd = tb_usd[0] if tb_usd else -1
     kinds = [
@@ -228,27 +229,24 @@ def pick(con: sqlite3.Connection, per_kind: int):
         "shared-formula children far from the master",
         "implicit intersection (_xlfn.SINGLE)",
     ]
-    found = {k: [] for k in kinds}
+    # candidates[kind][sheet_idx] -> up to per_kind cells; the final choice
+    # takes them round-robin across sheets so the sample is spread out.
+    candidates = {k: {} for k in kinds}
     far = []  # (distance, sheet_idx, a1)
-    seen_sheets = {k: set() for k in kinds}
 
-    def add(kind, sheet_idx, a1, spread=True):
-        bucket = found[kind]
-        if len(bucket) >= per_kind:
-            return
-        if spread and sheet_idx in seen_sheets[kind] and len(seen_sheets[kind]) < per_kind:
-            return  # prefer different sheets while there is room
-        seen_sheets[kind].add(sheet_idx)
-        bucket.append((sheet_idx, a1))
+    def add(kind, sheet_idx, a1):
+        bucket = candidates[kind].setdefault(sheet_idx, [])
+        if len(bucket) < per_kind:
+            bucket.append((sheet_idx, a1))
 
     for sheet_idx, a1, row, col, text, fkind, master in con.execute(
         "SELECT sheet_idx, a1, row, col, formula, fkind, shared_master FROM cells WHERE formula IS NOT NULL ORDER BY sheet_idx DESC, row, col"
     ):
         if sheet_idx == tb_usd and row == 8:
             if "HsGetValue" in text:
-                add(kinds[0], sheet_idx, a1, spread=False)
+                add(kinds[0], sheet_idx, a1)
             if 18 <= col <= 71 and "_xlfn.LAMBDA(" in text:
-                add(kinds[1], sheet_idx, a1, spread=False)
+                add(kinds[1], sheet_idx, a1)
         if "_xlfn.LET(" in text:
             add(kinds[2], sheet_idx, a1)
         if fkind == "shared" and a1 != master:
@@ -257,14 +255,23 @@ def pick(con: sqlite3.Connection, per_kind: int):
                 far.sort(reverse=True)
                 del far[64:]
         if len(text) < 260:
-            if "!" in text and fkind == "normal" and "'" in text:
+            if "'!" in text and "'!" in string_re.sub("", text):
                 add(kinds[3], sheet_idx, a1)
             if "{" in text:
                 add(kinds[5], sheet_idx, a1)
             if "_xlfn.SINGLE(" in text:
                 add(kinds[7], sheet_idx, a1)
-            if name_re is not None and len(found[kinds[4]]) < per_kind and name_re.search(text):
+            if name_re is not None and len(candidates[kinds[4]].get(sheet_idx, ())) < per_kind and name_re.search(text):
                 add(kinds[4], sheet_idx, a1)
+    found = {}
+    for kind in kinds:
+        chosen = []
+        buckets = [list(v) for _, v in sorted(candidates[kind].items())]
+        while len(chosen) < per_kind and any(buckets):
+            for bucket in buckets:
+                if bucket and len(chosen) < per_kind:
+                    chosen.append(bucket.pop(0))
+        found[kind] = chosen
     far.sort(reverse=True)
     used = set()
     for _, sheet_idx, a1 in far:
@@ -278,7 +285,7 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("root")
     parser.add_argument("db")
-    parser.add_argument("--per-kind", type=int, default=5)
+    parser.add_argument("--per-kind", type=int, default=6)
     args = parser.parse_args()
     con = sqlite3.connect(args.db)
     parts = {i: (n, p) for i, n, p in con.execute("SELECT sheet_idx, name, part FROM sheets")}

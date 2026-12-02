@@ -25,11 +25,24 @@ import sqlite3
 import struct
 import sys
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from biff12 import ERROR_LITERALS, a1, decode_rk, iter_records, rfx_a1  # noqa: E402
+from biff12 import (  # noqa: E402
+    BRT_ARR_FMLA,
+    BRT_BEGIN_SHEET_DATA,
+    BRT_CELL_META,
+    BRT_CELL_R_STRING,
+    BRT_END_SHEET_DATA,
+    BRT_SHR_FMLA,
+    BRT_WS_DIM,
+    ERROR_LITERALS,
+    a1,
+    decode_rk,
+    iter_records,
+    rfx_a1,
+)
 from formula import MODE_CELL, MODE_SHARED, FormulaContext, FormulaError, decode_formula, ptg_exp_target  # noqa: E402
 from workbook import Workbook, load_shared_strings, load_workbook, sqlite_safe  # noqa: E402
 
@@ -157,7 +170,7 @@ def parse_sheet(
     ctx: FormulaContext,
     sst: List[str],
     dynamic_cm: Dict[int, bool],
-) -> Dict[str, object]:
+) -> Dict[str, Any]:
     """Parse one worksheet part.
 
     Returns a dict with the row tuples for the per-sheet tables plus
@@ -181,16 +194,17 @@ def parse_sheet(
     n_sst = len(sst)
     append = cells.append
     notes: List[str] = []  # filled by decode_formula when it had to repair a formula
+    dynamic_ids = {cm for cm, flag in dynamic_cm.items() if flag}  # BrtCellMeta values meaning "dynamic array"
 
     for rid, off, length in iter_records(data):
         counts[rid] = counts.get(rid, 0) + 1
         if rid > 11:
             # ---------- non-cell records ----------
-            if rid == 427 or rid == 426:  # BrtShrFmla / BrtArrFmla
+            if rid == BRT_SHR_FMLA or rid == BRT_ARR_FMLA:
                 rfx = struct.unpack_from("<iiii", data, off)
                 pos = off + 16
                 always_calc = 0
-                if rid == 426:
+                if rid == BRT_ARR_FMLA:  # one flag byte, bit 0 = fAlwaysCalc
                     always_calc = data[pos] & 1
                     pos += 1
                 cce = _u32(data, pos)[0]
@@ -201,7 +215,7 @@ def parse_sheet(
                 pos += 4
                 rgcb = data[pos : pos + cb]
                 pos += cb
-                where = "BrtShrFmla" if rid == 427 else "BrtArrFmla"
+                where = "BrtShrFmla" if rid == BRT_SHR_FMLA else "BrtArrFmla"
                 host = last_cell if last_cell is not None else (-1, -1)
                 host_a1 = a1(*host) if last_cell is not None else "?"
                 if pos != off + length:
@@ -210,20 +224,20 @@ def parse_sheet(
                 if last_target is None:
                     errors.append((sheet_idx, host_a1, where, "record does not follow a formula cell holding PtgExp", rgce.hex()))
                     continue
-                table = shared if rid == 427 else arrays
+                table = shared if rid == BRT_SHR_FMLA else arrays
                 if last_target in shared or last_target in arrays:
                     errors.append((sheet_idx, host_a1, where, f"second linked formula for master {a1(*last_target)}", rgce.hex()))
                     continue
                 table[last_target] = _Linked(rfx, rgce, rgcb, always_calc, host)
-            elif rid == 49:  # BrtCellMeta: applies to the next cell record
+            elif rid == BRT_CELL_META:  # applies to the next cell record
                 pending_cm = _u32(data, off)[0]
-            elif rid == 148:  # BrtWsDim
+            elif rid == BRT_WS_DIM:
                 dim = rfx_a1(struct.unpack_from("<iiii", data, off))
-            elif rid == 145:
+            elif rid == BRT_BEGIN_SHEET_DATA:
                 in_sheet_data = True
-            elif rid == 146:
+            elif rid == BRT_END_SHEET_DATA:
                 in_sheet_data = False
-            elif rid == 62:  # BrtCellRString: rich inline string (not expected)
+            elif rid == BRT_CELL_R_STRING:  # rich inline string cell: not supported, must not pass silently
                 errors.append((sheet_idx, "?", "BrtCellRString", "rich inline string cell not supported", ""))
             continue
 
@@ -346,7 +360,7 @@ def parse_sheet(
             if (r, c) == target:
                 try:
                     cell[6] = decode_formula(link.rgce, link.rgcb, ctx, r, c, sheet0, MODE_SHARED, notes)
-                    cell[7] = "dynamic" if dynamic_cm.get(cell[11]) else "array"
+                    cell[7] = "dynamic" if link.master_cm in dynamic_ids else "array"
                     if notes:
                         errors.append((sheet_idx, cell[3], "repaired", notes.pop(), link.rgce.hex()))
                 except FormulaError as exc:
@@ -358,7 +372,7 @@ def parse_sheet(
                 # just caches one element of the result.  'spill' when the
                 # master is a dynamic array, 'array-member' for a legacy
                 # multi-cell CSE array.
-                if dynamic_cm.get(link.master_cm):
+                if link.master_cm in dynamic_ids:
                     n_spill += 1
                     cell[7] = "spill"
                 else:
@@ -390,7 +404,7 @@ def parse_sheet(
         if link.users == 0:
             errors.append((sheet_idx, a1(*target), "BrtArrFmla", "array formula is not attached to any cell", link.rgce.hex()))
         array_rows.append(
-            (sheet_idx, rfx_a1(link.rfx), a1(*target), text, 1 if dynamic_cm.get(link.master_cm) else 0, link.always_calc)
+            (sheet_idx, rfx_a1(link.rfx), a1(*target), text, 1 if link.master_cm in dynamic_ids else 0, link.always_calc)
         )
 
     return {
@@ -407,7 +421,7 @@ def parse_sheet(
     }
 
 
-def _work(job: Tuple[int, str]) -> Dict[str, object]:
+def _work(job: Tuple[int, str]) -> Dict[str, Any]:
     """Worker entry point: parse one sheet and write its temporary database."""
     sheet_idx, part = job
     assert _G_WB is not None and _G_CTX is not None
@@ -453,7 +467,7 @@ def _sha256(path: str) -> str:
     return digest.hexdigest()
 
 
-def extract(root: str, out_path: str, jobs: int = 4, source: Optional[str] = None) -> Dict[str, object]:
+def extract(root: str, out_path: str, jobs: int = 4, source: Optional[str] = None) -> Dict[str, Any]:
     """Run the whole extraction; returns a small summary dict."""
     started = time.time()
     workbook = load_workbook(root)
@@ -471,7 +485,7 @@ def extract(root: str, out_path: str, jobs: int = 4, source: Optional[str] = Non
     todo = [(s.index, s.part) for s in workbook.sheets if s.part]
     # Largest parts first so the pool stays balanced.
     todo.sort(key=lambda job: -os.path.getsize(os.path.join(root, job[1])))
-    results: Dict[int, Dict[str, object]] = {}
+    results: Dict[int, Dict[str, Any]] = {}
     with multiprocessing.Pool(jobs, initializer=_init_worker, initargs=(root, tmp_dir, workbook)) as pool:
         for res in pool.imap_unordered(_work, todo, chunksize=1):
             results[int(res["sheet_idx"])] = res
@@ -482,7 +496,7 @@ def extract(root: str, out_path: str, jobs: int = 4, source: Optional[str] = Non
         con.execute("PRAGMA synchronous=OFF")
         con.executescript(SCHEMA)
         for sheet in workbook.sheets:
-            res = results.get(sheet.index)
+            done = results.get(sheet.index)
             con.execute(
                 "INSERT INTO sheets VALUES (?,?,?,?,?,?,?)",
                 (
@@ -490,18 +504,18 @@ def extract(root: str, out_path: str, jobs: int = 4, source: Optional[str] = Non
                     sheet.name,
                     sheet.state,
                     sheet.part,
-                    res["dim"] if res else None,
-                    res["n_cells"] if res else 0,
-                    res["n_formulas"] if res else 0,
+                    done["dim"] if done else None,
+                    done["n_cells"] if done else 0,
+                    done["n_formulas"] if done else 0,
                 ),
             )
-            if not res:
+            if not done:
                 con.execute(
                     "INSERT INTO decode_errors VALUES (?,?,?,?,?)",
                     (sheet.index, "", "sheet", "no worksheet part found for this sheet", ""),
                 )
                 continue
-            con.execute("ATTACH DATABASE ? AS part", (res["tmp"],))
+            con.execute("ATTACH DATABASE ? AS part", (done["tmp"],))
             for table in _PER_SHEET_TABLES:
                 order = " ORDER BY rowid"
                 con.execute(f"INSERT INTO main.{table} SELECT * FROM part.{table}{order}")

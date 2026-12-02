@@ -476,6 +476,51 @@ def main() -> int:
                 out(f"    [{s['sheet_idx']:>3}] {s['name']}: compared {s['compared']}, mismatch {s['mismatch']}, "
                     f"only_oracle {len(s['only_oracle'])}, only_db {s['only_db']}, array_flag_diff {s['array_flag_diff']}")
     only_oracle = all_only_oracle
+    # ---- defined names: the oracle's <definedName> entries against the names table
+    con = sqlite3.connect(args.db)
+    db_names = {}
+    for name, scope, formula in con.execute("SELECT name, scope_sheet_idx, formula FROM names"):
+        db_names[(name, scope)] = formula
+    con.close()
+    oracle_names = []
+    for attrs, text in re.findall(r"<definedName([^>]*)>([^<]*)</definedName>", wbxml):
+        nm = re.search(r'name="([^"]*)"', attrs)
+        local = re.search(r'localSheetId="([0-9]+)"', attrs)
+        oracle_names.append((html.unescape(nm.group(1)), int(local.group(1)) + 1 if local else None, html.unescape(text)))
+    n_equal = n_norm = n_mangled = n_empty = 0
+    name_problems = []
+    for name, scope, text in oracle_names:
+        mine = db_names.get((name, scope))
+        if mine is None:
+            name_problems.append(f"{name!r} (scope {scope}): not in the names table")
+        elif text == "":
+            n_empty += 1  # LibreOffice kept the name but lost its definition
+        elif "#NAME" in text or "#REF!" in text and "#REF!" not in mine:
+            n_mangled += 1
+        elif text == mine:
+            n_equal += 1
+        elif normalise(text) == normalise(mine):
+            n_norm += 1
+        else:
+            name_problems.append(f"{name!r} (scope {scope}): oracle {text[:80]!r} vs db {mine[:80]!r}")
+    oracle_keys = {(n, sc) for n, sc, _ in oracle_names}
+    not_in_oracle = sorted(k[0] for k in db_names if k not in oracle_keys)
+    out("")
+    out("DEFINED NAMES")
+    out(f"  names table: {len(db_names)}, oracle <definedName>: {len(oracle_names)}")
+    out(f"  same (name, scope) present in the names table: {len(oracle_names) - sum(1 for p in name_problems if 'not in the names table' in p)}")
+    out(f"  definition text: equal {n_equal}, equal after normalisation {n_norm}, oracle definition EMPTY {n_empty}, "
+        f"oracle text mangled (#NAME / #REF!) {n_mangled}, mismatch {len(name_problems)}")
+    if n_empty:
+        out("  (the oracle lost the definition text of those names, which is why it writes #NAME? wherever a name is used;")
+        out("   name definitions are checked against pyxlsb2 in check4b instead)")
+    hidden_future = sum(1 for n in not_in_oracle if n.startswith("_xlfn.") or n.startswith("_xlpm."))
+    out(f"  in the names table but not written by the oracle: {len(not_in_oracle)} (of which _xlfn./_xlpm. placeholders: {hidden_future})")
+    for line in name_problems[:20]:
+        out("    NAME MISMATCH " + line)
+    report_only.append("NAMES NOT WRITTEN BY THE ORACLE: " + repr(not_in_oracle))
+    failures += len(name_problems)
+
     cover = {}
     for s in results:
         for tag, (n_all, n_ok) in s["coverage"].items():

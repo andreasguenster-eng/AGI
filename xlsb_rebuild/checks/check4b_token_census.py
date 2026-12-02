@@ -1,6 +1,7 @@
 """Check 4b - independent token census with pyxlsb2 (supplements check 4).
 
 Usage: python3 -I check4b_token_census.py <unzipped_xlsb_dir> <model.sqlite> [--jobs N]
+                                          [--source original.xlsb] [--names-only]
 
 The LibreOffice oracle of check 4 cannot confirm formulas that use defined
 names, lambda parameters or the Smart View add-in call, because LibreOffice
@@ -24,12 +25,17 @@ equal.  pyxlsb2 mis-sizes three BIFF12 tokens (PtgArray, PtgAttrChoose,
 PtgMemArea); streams containing them, or anything pyxlsb2 reports as unknown,
 are counted as "not tokenisable by pyxlsb2" and skipped.
 
+With ``--source`` the definitions of the defined names are also compared with
+pyxlsb2's own stringifier (see ``check_name_definitions``); the LibreOffice
+oracle cannot do that because it lost every name definition.
+
 pyxlsb2 is used ONLY here, as an oracle.  Exit status 0 when no mismatch.
 """
 from __future__ import annotations
 
 import argparse
 import collections
+import json
 import multiprocessing
 import os
 import re
@@ -41,7 +47,7 @@ _ROOT = _DB = ""
 _NAMES2 = []  # BrtName names as read by pyxlsb2
 _DB_NAMES = frozenset()
 _EXTERN = {}  # xti -> (sup_kind, first_sheet)
-_EXT_NAMES = []
+_EXT_NAMES = {}
 
 _STRING = re.compile(r'"(?:[^"]|"")*"')
 _QUOTED = re.compile(r"'(?:[^']|'')*'")
@@ -84,6 +90,9 @@ def _init(root: str, db: str) -> None:
     con = sqlite3.connect(db)
     _DB_NAMES = frozenset(n for (n,) in con.execute("SELECT name FROM names"))
     _EXTERN = {x: (k, f) for x, k, f in con.execute("SELECT xti, sup_kind, first_sheet FROM extern_sheets")}
+    # external-link names -> their 1-based index (what PtgNameX stores); one external book assumed
+    links = json.loads(con.execute("SELECT value FROM meta WHERE key='external_links'").fetchone()[0])
+    _EXT_NAMES = {name: i + 1 for link in links for i, name in enumerate(link["names"])}
     con.close()
 
 
@@ -165,7 +174,7 @@ def _norm_names(names):
             kind, first = _EXTERN.get(key[1], (None, None))
             out[("external" if kind == "book" else "self", key[2])] += count
         elif isinstance(key, tuple):
-            out[("external", 1 if key[1] == "HsGetValue" else key[1])] += count
+            out[("external", _EXT_NAMES.get(key[1], key[1]))] += count
         else:
             out[key if key in _DB_NAMES else "_xlnm." + key] += count
     return out
@@ -253,12 +262,75 @@ def _check(job):
     return name, sheet_idx, dict(st), examples
 
 
+_WHOLE_COL = re.compile(r"(\$?[A-Z]{1,3})\$?1:(\$?[A-Z]{1,3})\$?1048576(?![0-9])")
+_WHOLE_ROW = re.compile(r"(?<![A-Z$])\$?A(\$?[0-9]+):\$?XFD(\$?[0-9]+)")
+
+
+def check_name_definitions(root: str, db: str, source: str) -> int:
+    """Defined-name definitions against pyxlsb2's own stringifier.
+
+    pyxlsb2 prints simple reference formulas correctly but differs in layout:
+    it quotes every sheet name, puts a space after commas, writes ``-1.0`` for
+    ``-1`` and spells whole columns / rows as ``$Z$1:$Z$1048576`` /
+    ``$A$1:$XFD$4``.  Those
+    differences are normalised away (check 4's normaliser plus one regex).
+    Names it cannot print (``#PTG..`` / ``#UNK..`` markers or an exception)
+    are counted, not compared.  Returns the number of mismatches.
+    """
+    import pyxlsb2
+    from pyxlsb2 import recordtypes as rt
+    from pyxlsb2.formula import Formula
+    from pyxlsb2.recordreader import RecordReader
+
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from check4_formula_oracle import normalise
+
+    workbook = pyxlsb2.open_workbook(source)
+    con = sqlite3.connect(db)
+    mine = con.execute("SELECT name, is_builtin, formula FROM names ORDER BY name_idx").fetchall()
+    con.close()
+    with open(os.path.join(root, "xl/workbook.bin"), "rb") as fh:
+        records = [rec for rectype, rec in RecordReader(fh) if rectype == rt.NAME]
+    st = collections.Counter()
+    problems = []
+    if len(records) != len(mine):
+        problems.append(f"{len(records)} BrtName records seen by pyxlsb2, {len(mine)} rows in names")
+    for rec, (name, is_builtin, formula) in zip(records, mine):
+        if rec.name != (name[len("_xlnm."):] if is_builtin else name):
+            problems.append(f"name #{st['names'] + 1}: pyxlsb2 reads a different name")
+        st["names"] += 1
+        try:
+            theirs = Formula.parse(rec.formula_raw).stringify(workbook)
+        except Exception:
+            theirs = None
+        if theirs is None or "#PTG" in theirs or "#UNK" in theirs:
+            st["definition not printable by pyxlsb2"] += 1
+            continue
+        theirs = _WHOLE_ROW.sub(r"\1:\2", _WHOLE_COL.sub(r"\1:\2", theirs))
+        if normalise(theirs) == normalise(formula or ""):
+            st["definition equal"] += 1
+        else:
+            st["definition MISMATCH"] += 1
+            problems.append(f"name #{st['names']}: definition differs from pyxlsb2")
+    print("defined names against pyxlsb2:")
+    for key in sorted(st):
+        print(f"{key:>40}: {st[key]}")
+    for line in problems[:20]:
+        print("    ", line)
+    return len(problems)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("root")
     parser.add_argument("db")
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument("--source", help="the original .xlsb; enables the defined-name definition check")
+    parser.add_argument("--names-only", action="store_true", help="skip the (slow) token census")
     args = parser.parse_args()
+    name_failures = check_name_definitions(args.root, args.db, args.source) if args.source else 0
+    if args.names_only:
+        return 1 if name_failures else 0
     con = sqlite3.connect(args.db)
     jobs = con.execute("SELECT sheet_idx, name, part FROM sheets ORDER BY n_formulas DESC").fetchall()
     con.close()
@@ -276,7 +348,7 @@ def main() -> int:
         print(f"sheet {sheet_idx}:")
         for line in examples:
             print("    ", line)
-    return 1 if total.get("MISMATCH") else 0
+    return 1 if (total.get("MISMATCH") or name_failures) else 0
 
 
 if __name__ == "__main__":
